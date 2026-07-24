@@ -1,0 +1,43 @@
+# Runtime files (project state) - do not commit
+CURRENT.md
+TASKS.md
+AGENT_QUEUE.md
+执行报告/
+验收报告/
+问题报告/
+执行中/
+备份/
+*.csv
+path-mapping.csv
+error-log.csv
+执行报告/*.csv
+验收报告/*.csv
+问题报告/*.csv
+
+# Lock file
+.execution-lock
+
+# Credentials & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini

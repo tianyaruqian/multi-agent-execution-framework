@@ -1,0 +1,70 @@
+# CURRENT.md 状态文件 Schema
+
+# 字段约束定义，供 validate-state.ps1 或 agent 自检使用。
+
+fields:
+  创建时间:
+    type: string
+    format: date        # YYYY-MM-DD
+    required: true
+
+  更新时间:
+    type: string
+    format: datetime    # ISO 8601
+    required: true
+
+  项目名:
+    type: string
+    required: true
+
+  当前阶段:
+    type: string
+    pattern: "^Stage-\\d+$"
+    required: true
+
+  已完成批次:
+    type: array
+    items:
+      type: string
+      pattern: "^batch-\\d{3}$"
+    required: true
+
+  运行中任务:
+    type: string
+    nullable: true      # null 或 task_id
+    required: false
+
+  系统状态:
+    type: string
+    enum:
+      - IDLE
+      - RUNNING
+      - WAITING_CONFIRM
+      - BLOCKED
+      - ERROR
+      - COMPLETED
+    required: true
+
+  风险等级:
+    type: string
+    enum:
+      - 低
+      - 中
+      - 高
+    required: false
+
+# 合法状态迁移表
+state_transitions:
+  PENDING:        [RUNNING]
+  RUNNING:        [COMPLETED, BLOCKED, ERROR, CANCELLED]
+  BLOCKED:        [PENDING]
+  ERROR:          [PENDING]
+  WAITING_CONFIRM: [PENDING, COMPLETED, BLOCKED]
+  COMPLETED:      []          # 终态，不可回退（除非人工恢复）
+  CANCELLED:      []          # 终态，不可回退（除非人工恢复）
+
+# 禁止的迁移（除非有人工确认和恢复说明）
+forbidden_transitions:
+  - [COMPLETED, RUNNING]
+  - [CANCELLED, RUNNING]
+  - [PENDING, COMPLETED]     # 不可跳过执行直接标记完成

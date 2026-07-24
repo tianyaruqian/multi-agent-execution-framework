@@ -1,0 +1,80 @@
+# TASKS.md 任务队列 Schema
+
+# 字段约束定义，供 validate-state.ps1 或 agent 自检使用。
+
+task_fields:
+  batch_id:
+    type: string
+    pattern: "^batch-\\d{3}$"
+    required: true
+
+  角色:
+    type: string
+    enum:
+      - Scanner-Agent
+      - Builder-Agent
+      - Migrator-Agent
+      - Auditor-Agent
+      - Fixer-Agent
+      - Coordinator-Agent
+    required: true
+
+  状态:
+    type: string
+    enum:
+      - PENDING
+      - RUNNING
+      - COMPLETED
+      - BLOCKED
+      - ERROR
+      - CANCELLED
+      - WAITING_CONFIRM
+    required: true
+
+  范围:
+    type: string
+    required: true
+
+  输出:
+    type: string
+    required: false
+
+  风险:
+    type: string
+    enum:
+      - 低
+      - 中
+      - 高
+    required: false
+
+  安全级别:
+    type: string
+    enum:
+      - AUTO
+      - BACKUP
+      - CONFIRM
+    required: true
+
+  并行:
+    type: boolean
+    required: true
+
+  依赖:
+    type: array
+    items:
+      type: string
+    required: true
+
+# 幂等性规范（每个 batch 应定义）
+idempotency:
+  inputs:       string[]    # 输入文件范围
+  outputs:      string[]    # 输出文件范围
+  done_marker:  string      # 完成标记文件路径（如 执行报告/batch-001-report.md）
+  verification: string[]    # 验证条件列表
+  rollback:     string[]    # 回滚步骤
+  rerun_policy:
+    type: string
+    enum:
+      - always              # 每次都重跑
+      - skip_if_verified    # 验证通过则跳过
+      - never               # 不可重跑

@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""
+MAEF (Multi-Agent Execution Framework) 工具函数集
+
+可作为模块导入或 CLI 使用:
+    python maef_utils.py backup /path/to/source /path/to/backup batch-001
+    python maef_utils.py hash-compare /path/to/fileA /path/to/fileB
+    python maef_utils.py lock acquire /project/root Coordinator-Agent
+    python maef_utils.py lock release /project/root
+    python maef_utils.py lock heartbeat /project/root
+    python maef_utils.py lock check /project/root
+    python maef_utils.py git-status
+    python maef_utils.py symlinks /path/to/root
+    python maef_utils.py large-files /path/to/root
+"""
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional, Tuple
+
+
+# ── 文件备份 ──────────────────────────────────────────────────────────────
+
+def backup_files(source_path: str, backup_root: str, batch_id: str) -> str:
+    """创建带时间戳的备份目录。
+
+    使用微秒时间戳避免同一批次重复备份时的目录冲突。
+
+    Args:
+        source_path: 源文件或目录路径
+        backup_root: 备份根目录
+        batch_id: 批次编号（如 batch-001）
+
+    Returns:
+        创建的备份目录路径
+    """
+    import re as _re
+    if not _re.match(r"^batch-\d{3}$", batch_id):
+        raise ValueError(f"batch_id 格式应为 batch-NNN，实际为 '{batch_id}'")
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest = os.path.join(backup_root, f"{batch_id}_{timestamp}")
+    if os.path.isdir(source_path):
+        shutil.copytree(source_path, dest)
+    else:
+        os.makedirs(dest, exist_ok=True)
+        shutil.copy2(source_path, dest)
+    return dest
+
+
+# ── 文件哈希比对 ──────────────────────────────────────────────────────────
+
+def compute_file_hash(file_path: str, algorithm: str = "sha256") -> str:
+    """计算文件哈希值。"""
+    h = hashlib.new(algorithm)
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(8192), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compare_file_hash(path_a: str, path_b: str) -> bool:
+    """比较两个文件的 SHA256 哈希是否一致。
+
+    Returns:
+        True 如果哈希一致，False 否则
+    """
+    return compute_file_hash(path_a) == compute_file_hash(path_b)
+
+
+# ── 文件锁定检测 ──────────────────────────────────────────────────────────
+
+def is_file_locked(file_path: str) -> bool:
+    """检测文件是否被其他进程锁定。
+
+    Returns:
+        True 如果文件被锁定，False 否则
+    """
+    try:
+        with open(file_path, "a"):
+            pass
+        return False
+    except OSError:
+        return True
+
+
+# ── 符号链接检测 ──────────────────────────────────────────────────────────
+
+def get_symbolic_links(root_path: str, max_depth: int = 3) -> list:
+    """递归查找目录下的符号链接。
+
+    Returns:
+        字典列表: [{"path": ..., "target": ...}, ...]
+    """
+    results = []
+    root = Path(root_path)
+    for item in root.rglob("*"):
+        try:
+            rel = item.relative_to(root)
+            if len(rel.parts) > max_depth:
+                continue
+        except ValueError:
+            continue
+        if item.is_symlink():
+            results.append({
+                "path": str(item),
+                "target": str(item.readlink()),
+            })
+    return results
+
+
+# ── 大文件过滤 ────────────────────────────────────────────────────────────
+
+def get_large_files(path: str, max_size_bytes: int = 50 * 1024 * 1024) -> list:
+    """查找超过指定大小的文件。
+
+    Args:
+        path: 搜索根目录
+        max_size_bytes: 最大大小（字节），默认 50MB
+
+    Returns:
+        字典列表: [{"path": ..., "size_mb": ...}, ...]
+    """
+    results = []
+    for p in Path(path).rglob("*"):
+        if p.is_file() and p.stat().st_size > max_size_bytes:
+            results.append({
+                "path": str(p),
+                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+            })
+    return results
+
+
+# ── Git 状态检查 ──────────────────────────────────────────────────────────
+
+def get_git_status_summary(repo_path: str = ".") -> str:
+    """获取 Git 工作区状态摘要。
+
+    Returns:
+        状态描述字符串，非 Git 仓库返回 "不是 Git 仓库"
+    """
+    try:
+        result = subprocess.run(
+            ["git", "status", "--short"],
+            capture_output=True, text=True, cwd=repo_path
+        )
+        if result.returncode != 0:
+            return "不是 Git 仓库"
+        lines = [l for l in result.stdout.strip().splitlines() if l]
+        if not lines:
+            return "干净"
+        added = sum(1 for l in lines if l.startswith("??") or l.startswith("A"))
+        modified = sum(1 for l in lines if l.startswith(" M") or l.startswith("M "))
+        deleted = sum(1 for l in lines if l.startswith(" D") or l.startswith("D "))
+        return f"有 {added} 新增, {modified} 修改, {deleted} 删除 (未提交)"
+    except FileNotFoundError:
+        return "Git 未安装或不在 PATH 中"
+
+
+# ── 错误日志 ──────────────────────────────────────────────────────────────
+
+def write_error_log(source: str, error_type: str, message: str,
+                    log_file: str = "error-log.csv") -> None:
+    """追加一条错误记录到 CSV 日志。
+
+    Args:
+        source: 错误来源（如 batch-001）
+        error_type: 错误类型
+        message: 错误描述
+        log_file: 日志文件路径
+    """
+    write_header = not os.path.exists(log_file)
+    with open(log_file, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if write_header:
+            writer.writerow(["Timestamp", "Source", "ErrorType", "Message"])
+        writer.writerow([
+            datetime.now(timezone.utc).isoformat(),
+            source, error_type, message
+        ])
+
+
+# ── 执行锁 ────────────────────────────────────────────────────────────────
+
+LOCK_HEARTBEAT_INTERVAL = 300   # 5 分钟
+LOCK_EXPIRY_SECONDS = 1800      # 30 分钟
+
+
+def _lock_path(project_root: str) -> str:
+    return os.path.join(project_root, ".execution-lock")
+
+
+def _parse_lock(lock_file: str) -> dict:
+    """解析锁文件内容为字典。"""
+    data = {}
+    with open(lock_file, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("#") or not line:
+                continue
+            if ": " in line:
+                k, v = line.split(": ", 1)
+                data[k.strip()] = v.strip()
+    return data
+
+
+def _generate_owner_token() -> str:
+    """生成不可猜测的 owner token。"""
+    import secrets
+    return secrets.token_hex(32)
+
+
+def _write_lock_atomic(lock_file: str, content: str) -> bool:
+    """原子写入锁文件：先写临时文件，再 os.replace()。
+
+    Returns:
+        True 如果写入成功
+    """
+    tmp = lock_file + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, lock_file)
+        return True
+    except FileExistsError:
+        # 临时文件已存在，清理
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+    except OSError:
+        return False
+
+
+def _parse_iso(ts: str) -> datetime:
+    """解析 ISO 时间字符串，兼容无时区的情况。"""
+    try:
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return datetime.now(timezone.utc)
+
+
+def acquire_lock(project_root: str, agent_role: str = "Coordinator-Agent",
+                 session_id: str = "unknown") -> Optional[str]:
+    """原子获取执行锁。
+
+    使用 os.open(O_CREAT | O_EXCL) 保证原子性。
+    返回 owner_token（成功）或 None（失败）。
+    """
+    lf = _lock_path(project_root)
+
+    # 如果锁文件已存在，检查是否过期
+    if os.path.exists(lf):
+        data = _parse_lock(lf)
+        heartbeat = data.get("heartbeat_at", data.get("acquired_at", ""))
+        elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
+        if elapsed > LOCK_EXPIRY_SECONDS:
+            print(f"警告: 检测到过期执行锁（最后心跳 {int(elapsed//60)} 分钟前）")
+            print(f"提示: 使用 --force 参数可强制接管过期锁")
+            return None
+        else:
+            print(f"错误: 发现活跃执行锁（{int(elapsed//60)} 分钟前心跳）")
+            print(f"锁所有者: {data.get('session_id', 'unknown')} / {data.get('agent_role', 'unknown')}")
+            return None
+
+    # 原子创建锁文件
+    owner_token = _generate_owner_token()
+    now = datetime.now(timezone.utc).isoformat()
+    content = (
+        f"# Execution Lock\n"
+        f"session_id: {session_id}\n"
+        f"owner_token: {owner_token}\n"
+        f"acquired_at: {now}\n"
+        f"heartbeat_at: {now}\n"
+        f"project_root: {project_root}\n"
+        f"agent_role: {agent_role}\n"
+        f"status: RUNNING\n"
+        f"current_batch: null\n"
+    )
+
+    if _write_lock_atomic(lf, content):
+        return owner_token
+    return None
+
+
+def acquire_lock_force(project_root: str, agent_role: str = "Coordinator-Agent",
+                       session_id: str = "unknown") -> Optional[str]:
+    """强制获取执行锁（清除过期锁）。
+
+    仅当锁确实过期时才允许强制接管。
+    返回 owner_token（成功）或 None（失败）。
+    """
+    lf = _lock_path(project_root)
+
+    if os.path.exists(lf):
+        data = _parse_lock(lf)
+        heartbeat = data.get("heartbeat_at", data.get("acquired_at", ""))
+        elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
+        if elapsed <= LOCK_EXPIRY_SECONDS:
+            print(f"错误: 锁仍活跃（{int(elapsed//60)} 分钟前心跳），不可强制接管")
+            return None
+        # 过期锁，可以清除
+        try:
+            os.remove(lf)
+        except OSError:
+            pass
+
+    return acquire_lock(project_root, agent_role, session_id)
+
+
+def release_lock(project_root: str, owner_token: str) -> bool:
+    """释放执行锁（需要验证 owner_token）。
+
+    Returns:
+        True 如果成功释放，False 如果 token 不匹配或锁不存在
+    """
+    lf = _lock_path(project_root)
+    if not os.path.exists(lf):
+        return False
+
+    data = _parse_lock(lf)
+    if data.get("owner_token") != owner_token:
+        print("错误: owner_token 不匹配，无法释放锁")
+        return False
+
+    try:
+        os.remove(lf)
+        return True
+    except OSError:
+        return False
+
+
+def heartbeat_lock(project_root: str, owner_token: str) -> bool:
+    """更新锁文件的 heartbeat_at（需要验证 owner_token）。
+
+    使用临时文件 + os.replace() 保证原子性。
+    """
+    lf = _lock_path(project_root)
+    if not os.path.exists(lf):
+        return False
+
+    data = _parse_lock(lf)
+    if data.get("owner_token") != owner_token:
+        print("错误: owner_token 不匹配，无法更新心跳")
+        return False
+
+    data["heartbeat_at"] = datetime.now(timezone.utc).isoformat()
+    lines = ["# Execution Lock"]
+    for k, v in data.items():
+        lines.append(f"{k}: {v}")
+    content = "\n".join(lines) + "\n"
+
+    tmp = lf + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, lf)
+        return True
+    except OSError:
+        return False
+
+
+def check_lock(project_root: str) -> Optional[dict]:
+    """检查锁状态，返回锁信息或 None（不暴露 owner_token）。"""
+    lf = _lock_path(project_root)
+    if not os.path.exists(lf):
+        return None
+    data = _parse_lock(lf)
+    heartbeat = data.get("heartbeat_at", data.get("acquired_at", ""))
+    elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
+    # 不暴露 owner_token
+    safe_data = {k: v for k, v in data.items() if k != "owner_token"}
+    safe_data["elapsed_minutes"] = round(elapsed / 60, 1)
+    safe_data["expired"] = elapsed > LOCK_EXPIRY_SECONDS
+    return safe_data
+
+
+# ── 路径冲突检测 ──────────────────────────────────────────────────────────
+
+def detect_path_conflict(path_a: str, path_b: str) -> bool:
+    """检测两个路径是否有包含关系（冲突）。
+
+    使用规范化后的绝对路径和 pathlib 进行精确比较，
+    避免字符串前缀导致的误判（如 batch-1 vs batch-10）。
+
+    Returns:
+        True 如果路径有重叠，False 否则
+    """
+    a = Path(path_a).resolve()
+    b = Path(path_b).resolve()
+    try:
+        a.relative_to(b)
+        return True
+    except ValueError:
+        pass
+    try:
+        b.relative_to(a)
+        return True
+    except ValueError:
+        pass
+    return False
+
+
+# ── CLI 入口 ──────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="MAEF 工具函数集 — 多 Agent 执行框架的跨平台工具"
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    # backup
+    p = sub.add_parser("backup", help="创建带时间戳的备份")
+    p.add_argument("source", help="源文件或目录")
+    p.add_argument("backup_root", help="备份根目录")
+    p.add_argument("batch_id", help="批次编号")
+
+    # hash-compare
+    p = sub.add_parser("hash-compare", help="比较两个文件的 SHA256 哈希")
+    p.add_argument("path_a", help="文件 A")
+    p.add_argument("path_b", help="文件 B")
+
+    # hash
+    p = sub.add_parser("hash", help="计算单个文件的 SHA256 哈希")
+    p.add_argument("file", help="文件路径")
+
+    # lock
+    p = sub.add_parser("lock", help="执行锁管理")
+    lock_sub = p.add_subparsers(dest="lock_action")
+    la = lock_sub.add_parser("acquire", help="获取锁")
+    la.add_argument("project_root")
+    la.add_argument("--role", default="Coordinator-Agent")
+    la.add_argument("--session", default="unknown")
+    la.add_argument("--force", action="store_true", help="强制接管过期锁")
+    lr = lock_sub.add_parser("release", help="释放锁")
+    lr.add_argument("project_root")
+    lr.add_argument("--token", required=True, help="owner_token")
+    lh = lock_sub.add_parser("heartbeat", help="更新心跳")
+    lh.add_argument("project_root")
+    lh.add_argument("--token", required=True, help="owner_token")
+    lc = lock_sub.add_parser("check", help="检查锁状态")
+    lc.add_argument("project_root")
+
+    # git-status
+    p = sub.add_parser("git-status", help="Git 工作区状态摘要")
+    p.add_argument("--repo", default=".", help="仓库路径")
+
+    # symlinks
+    p = sub.add_parser("symlinks", help="查找符号链接")
+    p.add_argument("root", help="搜索根目录")
+    p.add_argument("--depth", type=int, default=3)
+
+    # large-files
+    p = sub.add_parser("large-files", help="查找大文件")
+    p.add_argument("root", help="搜索根目录")
+    p.add_argument("--max-mb", type=float, default=50, help="最大 MB")
+
+    # error-log
+    p = sub.add_parser("error-log", help="追加错误日志")
+    p.add_argument("source")
+    p.add_argument("error_type")
+    p.add_argument("message")
+    p.add_argument("--file", default="error-log.csv")
+
+    # conflict
+    p = sub.add_parser("conflict", help="检测路径冲突")
+    p.add_argument("path_a")
+    p.add_argument("path_b")
+
+    args = parser.parse_args()
+
+    if args.command == "backup":
+        dest = backup_files(args.source, args.backup_root, args.batch_id)
+        print(f"备份完成: {dest}")
+
+    elif args.command == "hash-compare":
+        match = compare_file_hash(args.path_a, args.path_b)
+        print(f"哈希{'一致' if match else '不一致'}")
+        sys.exit(0 if match else 1)
+
+    elif args.command == "hash":
+        h = compute_file_hash(args.file)
+        print(f"{h}  {args.file}")
+
+    elif args.command == "lock":
+        if args.lock_action == "acquire":
+            fn = acquire_lock_force if args.force else acquire_lock
+            token = fn(args.project_root, args.role, args.session)
+            if token:
+                print(f"锁已获取，owner_token: {token}")
+                sys.exit(0)
+            else:
+                sys.exit(1)
+        elif args.lock_action == "release":
+            if release_lock(args.project_root, args.token):
+                print("锁已释放")
+            else:
+                print("释放失败: token 不匹配或锁不存在")
+                sys.exit(1)
+        elif args.lock_action == "heartbeat":
+            if heartbeat_lock(args.project_root, args.token):
+                print("心跳已更新")
+            else:
+                print("更新失败: token 不匹配或锁不存在")
+                sys.exit(1)
+        elif args.lock_action == "check":
+            info = check_lock(args.project_root)
+            if info:
+                print(json.dumps(info, indent=2, ensure_ascii=False))
+            else:
+                print("无锁")
+        else:
+            p.print_help()
+
+    elif args.command == "git-status":
+        print(get_git_status_summary(args.repo))
+
+    elif args.command == "symlinks":
+        links = get_symbolic_links(args.root, args.depth)
+        for l in links:
+            print(f"{l['path']} -> {l['target']}")
+        if not links:
+            print("未找到符号链接")
+
+    elif args.command == "large-files":
+        files = get_large_files(args.root, int(args.max_mb * 1024 * 1024))
+        for f in files:
+            print(f"{f['size_mb']} MB  {f['path']}")
+        if not files:
+            print("未找到大文件")
+
+    elif args.command == "error-log":
+        write_error_log(args.source, args.error_type, args.message, args.file)
+        print("错误日志已追加")
+
+    elif args.command == "conflict":
+        conflict = detect_path_conflict(args.path_a, args.path_b)
+        print(f"路径{'有冲突' if conflict else '无冲突'}")
+        sys.exit(0 if not conflict else 1)
+
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

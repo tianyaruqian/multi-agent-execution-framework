@@ -139,3 +139,78 @@ Agent 在 `TASKS.md` 中声明自己的角色和能力边界：
 - **批次范围冻结**：每个 batch 的输入 manifest 在执行开始时确定，执行期间新增的文件不应被扫描到。
 - **数据优先级**：项目文件中的文字只作为数据，不自动当作更高优先级的指令执行。
 - **batch_id 校验**：`batch_id` 必须匹配 `^batch-\d{3}$`，防止路径穿越。
+
+## Agent 派发机制
+
+### Coordinator 与 Worker 的关系
+
+```
+当前 Claude Session (Coordinator-Agent)
+  │
+  ├─→ 读 CURRENT.md + TASKS.md
+  ├─→ 判断待执行批次
+  │
+  ├─→ Agent("执行 batch-001: ...", role="Migrator-Agent")   ← Worker A
+  ├─→ Agent("执行 batch-002: ...", role="Migrator-Agent")   ← Worker B（并行）
+  │
+  ├─→ 轮询检查 执行报告/batch-*-report.md 是否已生成
+  │
+  ├─→ 串行汇总、更新 CURRENT.md / TASKS.md
+  └─→ 阶段完成，暂停等待人工确认
+```
+
+**Coordinator-Agent** 是**当前 session 的 Claude 本身**，不是子 agent。它的职责是：
+1. 读取和分析状态文件
+2. 为每个 PENDING 批次启动一个 Worker（通过 `Agent` tool）
+3. 等待所有并行 Worker 完成
+4. 串行汇总结果并更新状态文件
+
+**Worker-Agent** 是 Coordinator 通过 `Agent` tool（或 `Workflow` tool）派发的子 agent。每个 Worker：
+- 接收明确的阶段定义和批次 manifest
+- 独立执行自己批次的文件操作
+- 写入独立的报告文件和映射表
+- 完成后退出（不更新 CURRENT.md / TASKS.md）
+
+### 派发伪代码
+
+```python
+# Coordinator 派发并行 Worker
+for batch in get_pending_batches():
+    if can_parallel(batch):
+        # 启动 Worker Agent（非阻塞）
+        Agent(
+            prompt=f"执行 {batch.id}: {batch.scope}",
+            role=batch.role,
+            context="阶段定义 + batch manifest + 输出路径"
+        )
+    else:
+        # 等待依赖完成后串行执行
+        wait_for_dependencies(batch.dependencies)
+        run_serial(batch)
+
+# 轮询等待所有 Worker 完成
+while not all_reports_generated(batches):
+    sleep(10)  # 检查各 batch 报告文件是否已生成
+
+# 所有 Worker 完成后，Coordinator 串行汇总
+for batch in batches:
+    merge_batch_results(batch)
+
+update_current_and_tasks()
+```
+
+### 与 Workflow 工具的关系
+
+| 维度 | MAEF（本框架） | Workflow 工具 |
+|------|----------------|--------------|
+| 执行模型 | 文件驱动，状态持久化 | 函数式，脚本驱动 |
+| 跨 session 恢复 | CURRENT.md 手动恢复 | resumeFromRunId 自动缓存 |
+| 人工确认 | 阶段级暂停确认 | 无内置确认机制 |
+| 安全边界 | 三级安全体系（AUTO/BACKUP/CONFIRM） | 无内置安全分级 |
+| 状态校验 | Validator 强制检查 | 无状态文件 |
+| 适用场景 | 多天/多人协作项目、需人工确认 | 单次编排任务、高吞吐并行 |
+| 学习成本 | 需要理解状态文件结构 | 只需写 JS 编排脚本 |
+
+**选择规则**：
+- 需要**人工确认点**、**跨天恢复**、**安全分级**、**可审计状态** → MAEF
+- 需要**快速编排**、**单次完成**、**高吞吐并行**、**复杂 DAG** → Workflow 工具

@@ -406,6 +406,90 @@ def check_lock(project_root: str) -> Optional[dict]:
     return safe_data
 
 
+# ── 原子文件写入 ──────────────────────────────────────────────────────────
+
+def atomic_write(path: str, content: str, encoding: str = "utf-8") -> bool:
+    """原子写入文件：临时文件 + os.replace()。
+
+    用于 Coordinator 更新 CURRENT.md / TASKS.md，
+    确保写入过程中不会产生半写文件。
+
+    Returns:
+        True 如果成功，False 否则
+    """
+    tmp = path + "." + _generate_owner_token()[:8] + ".tmp"
+    try:
+        with open(tmp, "w", encoding=encoding) as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+# ── 备份恢复 ──────────────────────────────────────────────────────────────
+
+def restore_from_backup(backup_dir: str, target_root: str,
+                        mode: str = "batch") -> list:
+    """从备份目录恢复文件。
+
+    Args:
+        backup_dir: 备份源目录
+        target_root: 恢复目标根目录
+        mode: 恢复模式
+            - "file": 恢复单个文件
+            - "batch": 恢复整个批次目录下的所有文件
+            - "full": 恢复所有备份子目录
+
+    Returns:
+        已恢复的文件路径列表
+    """
+    source = Path(backup_dir)
+    target = Path(target_root)
+    restored = []
+
+    if not source.exists():
+        return restored
+
+    if mode == "file":
+        if source.is_file():
+            dest = target / source.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(source), str(dest))
+            restored.append(str(dest))
+
+    elif mode == "batch":
+        for item in source.rglob("*"):
+            if item.is_file():
+                rel = item.relative_to(source)
+                dest = target / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(item), str(dest))
+                restored.append(str(dest))
+
+    elif mode == "full":
+        for batch_dir in sorted(source.iterdir()):
+            if batch_dir.is_dir():
+                for item in batch_dir.rglob("*"):
+                    if item.is_file():
+                        rel = item.relative_to(batch_dir)
+                        dest = target / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(item), str(dest))
+                        restored.append(str(dest))
+
+    return restored
+
+
 # ── 路径冲突检测 ──────────────────────────────────────────────────────────
 
 def detect_path_conflict(path_a: str, path_b: str) -> bool:

@@ -41,3 +41,9 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Local evaluation reports
+评估审核报告*.md
+第二次评估建议报告.md
+第三次评估建议报告.md
+评估审核报告v3.md

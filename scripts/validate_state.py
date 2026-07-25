@@ -174,13 +174,15 @@ def validate_tasks(tasks: list, file_path: str) -> list:
         issues.append(("WARN", f"{file_path}: 任务队列为空（新项目初始化后属正常状态）"))
         return issues
 
-    # batch ID 唯一性检查
+    # batch ID 唯一性和必填性检查
     batch_ids = []
     for task in tasks:
         tid = task["batch_id"] or task["title"]
 
-        # batch ID 格式
-        if task["batch_id"]:
+        # batch ID 必填
+        if not task["batch_id"]:
+            issues.append(("ERROR", f"{file_path}: 任务 '{tid}' 缺少 batch ID（标题需包含 batch-NNN）"))
+        else:
             batch_ids.append(task["batch_id"])
 
         fields = task["fields"]
@@ -240,7 +242,69 @@ def validate_tasks(tasks: list, file_path: str) -> list:
                     if dep and dep not in all_ids:
                         issues.append(("ERROR", f"{file_path}: 任务 '{tid}' 依赖 '{dep}' 不存在于任务队列中"))
 
+    # 依赖环检测（拓扑排序）
+    if batch_ids and not any(
+        t["batch_id"] for t in tasks if t["fields"].get("依赖", "").strip("[]")
+    ):
+        pass  # 无依赖关系，跳过
+    else:
+        try:
+            _detect_cycle(batch_ids, tasks, file_path, issues)
+        except Exception as e:
+            issues.append(("ERROR", f"{file_path}: 依赖分析异常: {e}"))
+
     return issues
+
+
+def _detect_cycle(batch_ids: list, tasks: list, file_path: str, issues: list) -> None:
+    """使用拓扑排序检测依赖环。"""
+    id_to_task = {t["batch_id"]: t for t in tasks if t["batch_id"]}
+    in_degree = {bid: 0 for bid in batch_ids}
+    adj = {bid: [] for bid in batch_ids}
+
+    for task in tasks:
+        tid = task["batch_id"]
+        if not tid:
+            continue
+        deps = task["fields"].get("依赖", "")
+        if deps:
+            deps_clean = deps.strip("[]")
+            if deps_clean:
+                for dep in deps_clean.split(","):
+                    dep = dep.strip()
+                    if dep and dep in batch_ids and dep != tid:
+                        adj[dep].append(tid)
+                        in_degree[tid] = in_degree.get(tid, 0) + 1
+
+    # 自依赖检测
+    for task in tasks:
+        tid = task["batch_id"]
+        if not tid:
+            continue
+        deps = task["fields"].get("依赖", "")
+        if deps:
+            deps_clean = deps.strip("[]")
+            if deps_clean:
+                for dep in deps_clean.split(","):
+                    dep = dep.strip()
+                    if dep == tid:
+                        issues.append(("ERROR", f"{file_path}: 任务 '{tid}' 不能依赖自身"))
+
+    # Kahn 算法
+    from collections import deque
+    queue = deque([bid for bid in batch_ids if in_degree.get(bid, 0) == 0])
+    visited = 0
+    while queue:
+        node = queue.popleft()
+        visited += 1
+        for nxt in adj.get(node, []):
+            in_degree[nxt] = in_degree.get(nxt, 0) - 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if visited != len(batch_ids):
+        remaining = [bid for bid in batch_ids if in_degree.get(bid, 0) > 0]
+        issues.append(("ERROR", f"{file_path}: 检测到依赖环，涉及任务: {remaining}"))
 
 
 # ── 交叉校验 ──────────────────────────────────────────────────────────────

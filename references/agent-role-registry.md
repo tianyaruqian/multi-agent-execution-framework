@@ -65,8 +65,9 @@
 |------|--------|--------|------|
 | CURRENT.md | Coordinator | 所有 Agent | 全局状态同步 |
 | TASKS.md | Coordinator | 所有 Agent | 任务分配和状态追踪 |
-| 批次报告 | 各 Agent | Coordinator/Auditor | 执行结果 |
-| path-mapping.csv | Migrator | Auditor | 路径变更记录 |
+| 执行报告/batch-*-report.md | 各 Worker | Coordinator/Auditor | 执行结果 |
+| 执行报告/batch-*-path-mapping.csv | 各 Worker | Coordinator | 批次路径映射 |
+| path-mapping.csv（总表） | Coordinator | Auditor | 全量路径变更记录 |
 
 ### 按需读取（次要方式）
 

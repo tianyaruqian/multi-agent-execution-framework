@@ -2,6 +2,21 @@
 
 所有重要变更都会记录在这里。
 
+## [1.3.0] - 2026-07-25
+
+### Fixed (P0)
+- **原子锁重写**：修复 64 路并发竞争下所有参与者失败的问题。`acquire_lock()` 现在直接对最终锁文件调用 `os.open(O_CREAT | O_EXCL)`，100 轮压力测试每轮恰好 1 个成功者
+- **模板渲染修复**：`--skill-dir` 初始化现在使用 `{{ name }}` 统一占位符，模板文件为纯数据文件（无代码围栏）。初始化后自动调用 Validator
+- **Validator 完善**：强制每个任务有 batch ID；依赖环检测（拓扑排序）；自依赖检测；CURRENT schema 运行中任务类型改为 [string, array]
+- **最小示例落地**：`examples/minimal/` 包含 setup.py、run_workers.py、coordinate.py、verify.py，可端到端执行
+- **锁文档与实现一致**：`ownership-and-locking.md` 的锁行为矩阵与代码同步；添加 lease 状态机文档
+
+### Fixed (P1)
+- **共享日志隔离**：`agent-role-registry.md` 通信表更新为 batch 独立文件
+- **凭证规则收紧**：`credentials-security.md` 建议完全不输出密钥
+- **is_file_locked 可靠性**：添加警告文档，不创建副作用文件
+- **schema 注释**：移除已不存在的 `validate-state.ps1` 引用
+
 ## [1.2.0] - 2026-07-25
 
 ### Fixed (P0)

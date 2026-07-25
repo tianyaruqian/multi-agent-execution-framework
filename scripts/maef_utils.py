@@ -82,14 +82,22 @@ def compare_file_hash(path_a: str, path_b: str) -> bool:
 def is_file_locked(file_path: str) -> bool:
     """检测文件是否被其他进程锁定。
 
+    警告：此函数不是可靠的跨平台锁检测，不应用于并发控制。
+    结果取决于操作系统和文件系统：
+    - Unix advisory lock 下可能误判为未锁定
+    - 权限不足与真正锁定无法区分
+    - 请改用 acquire_lock() 实现真正的并发控制
+
     Returns:
-        True 如果文件被锁定，False 否则
+        True 如果文件可能被锁定，False 否则
     """
+    if not os.path.exists(file_path):
+        return False
     try:
         with open(file_path, "a"):
             pass
         return False
-    except OSError:
+    except (OSError, PermissionError):
         return True
 
 
@@ -202,14 +210,17 @@ def _lock_path(project_root: str) -> str:
 def _parse_lock(lock_file: str) -> dict:
     """解析锁文件内容为字典。"""
     data = {}
-    with open(lock_file, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith("#") or not line:
-                continue
-            if ": " in line:
-                k, v = line.split(": ", 1)
-                data[k.strip()] = v.strip()
+    try:
+        with open(lock_file, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("#") or not line:
+                    continue
+                if ": " in line:
+                    k, v = line.split(": ", 1)
+                    data[k.strip()] = v.strip()
+    except OSError:
+        pass
     return data
 
 
@@ -217,30 +228,6 @@ def _generate_owner_token() -> str:
     """生成不可猜测的 owner token。"""
     import secrets
     return secrets.token_hex(32)
-
-
-def _write_lock_atomic(lock_file: str, content: str) -> bool:
-    """原子写入锁文件：先写临时文件，再 os.replace()。
-
-    Returns:
-        True 如果写入成功
-    """
-    tmp = lock_file + ".tmp"
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp, lock_file)
-        return True
-    except FileExistsError:
-        # 临时文件已存在，清理
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return False
-    except OSError:
-        return False
 
 
 def _parse_iso(ts: str) -> datetime:
@@ -258,16 +245,23 @@ def acquire_lock(project_root: str, agent_role: str = "Coordinator-Agent",
                  session_id: str = "unknown") -> Optional[str]:
     """原子获取执行锁。
 
-    使用 os.open(O_CREAT | O_EXCL) 保证原子性。
-    返回 owner_token（成功）或 None（失败）。
+    直接对最终锁文件调用 os.open(O_CREAT | O_EXCL)，保证多线程/多进程竞争下
+    每次恰好只有一个成功者。不依赖共享临时文件。
+
+    Returns:
+        owner_token（str）如果成功，None 如果已有活跃锁或竞争失败。
     """
     lf = _lock_path(project_root)
 
-    # 如果锁文件已存在，检查是否过期
+    # 先检查是否已存在锁文件，判断是否过期
     if os.path.exists(lf):
         data = _parse_lock(lf)
         heartbeat = data.get("heartbeat_at", data.get("acquired_at", ""))
-        elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
+        try:
+            elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
+        except (ValueError, TypeError):
+            print("警告: 锁文件格式损坏，标记为异常中断")
+            return None
         if elapsed > LOCK_EXPIRY_SECONDS:
             print(f"警告: 检测到过期执行锁（最后心跳 {int(elapsed//60)} 分钟前）")
             print(f"提示: 使用 --force 参数可强制接管过期锁")
@@ -277,7 +271,7 @@ def acquire_lock(project_root: str, agent_role: str = "Coordinator-Agent",
             print(f"锁所有者: {data.get('session_id', 'unknown')} / {data.get('agent_role', 'unknown')}")
             return None
 
-    # 原子创建锁文件
+    # 原子创建：直接对最终文件 O_EXCL
     owner_token = _generate_owner_token()
     now = datetime.now(timezone.utc).isoformat()
     content = (
@@ -291,10 +285,21 @@ def acquire_lock(project_root: str, agent_role: str = "Coordinator-Agent",
         f"status: RUNNING\n"
         f"current_batch: null\n"
     )
-
-    if _write_lock_atomic(lf, content):
+    try:
+        fd = os.open(lf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass  # 某些平台不支持 fsync
         return owner_token
-    return None
+    except FileExistsError:
+        # 竞争窗口：另一个线程/进程已经创建了锁文件
+        return None
+    except OSError:
+        return None
 
 
 def acquire_lock_force(project_root: str, agent_role: str = "Coordinator-Agent",
@@ -302,18 +307,19 @@ def acquire_lock_force(project_root: str, agent_role: str = "Coordinator-Agent",
     """强制获取执行锁（清除过期锁）。
 
     仅当锁确实过期时才允许强制接管。
-    返回 owner_token（成功）或 None（失败）。
     """
     lf = _lock_path(project_root)
 
     if os.path.exists(lf):
         data = _parse_lock(lf)
         heartbeat = data.get("heartbeat_at", data.get("acquired_at", ""))
-        elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
+        try:
+            elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
+        except (ValueError, TypeError):
+            elapsed = LOCK_EXPIRY_SECONDS + 1  # 格式损坏视为过期
         if elapsed <= LOCK_EXPIRY_SECONDS:
             print(f"错误: 锁仍活跃（{int(elapsed//60)} 分钟前心跳），不可强制接管")
             return None
-        # 过期锁，可以清除
         try:
             os.remove(lf)
         except OSError:
@@ -325,8 +331,8 @@ def acquire_lock_force(project_root: str, agent_role: str = "Coordinator-Agent",
 def release_lock(project_root: str, owner_token: str) -> bool:
     """释放执行锁（需要验证 owner_token）。
 
-    Returns:
-        True 如果成功释放，False 如果 token 不匹配或锁不存在
+    读取锁文件并校验 token，匹配则删除。
+    防止 ABA 竞争：先读取再比较再删除，但删除操作本身是原子的。
     """
     lf = _lock_path(project_root)
     if not os.path.exists(lf):
@@ -347,7 +353,8 @@ def release_lock(project_root: str, owner_token: str) -> bool:
 def heartbeat_lock(project_root: str, owner_token: str) -> bool:
     """更新锁文件的 heartbeat_at（需要验证 owner_token）。
 
-    使用临时文件 + os.replace() 保证原子性。
+    使用 owner 专属临时文件 + os.replace() 保证原子性。
+    临时文件名包含 token 的前 8 字符，避免多个 heartbeat 竞争同一 tmp。
     """
     lf = _lock_path(project_root)
     if not os.path.exists(lf):
@@ -364,13 +371,21 @@ def heartbeat_lock(project_root: str, owner_token: str) -> bool:
         lines.append(f"{k}: {v}")
     content = "\n".join(lines) + "\n"
 
-    tmp = lf + ".tmp"
+    # 使用 token 前缀的临时文件，避免多个 heartbeat 竞争
+    tmp = lf + "." + owner_token[:8] + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
+            f.flush()
         os.replace(tmp, lf)
         return True
     except OSError:
+        # 清理可能残留的临时文件
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
         return False
 
 
@@ -381,8 +396,10 @@ def check_lock(project_root: str) -> Optional[dict]:
         return None
     data = _parse_lock(lf)
     heartbeat = data.get("heartbeat_at", data.get("acquired_at", ""))
-    elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
-    # 不暴露 owner_token
+    try:
+        elapsed = (datetime.now(timezone.utc) - _parse_iso(heartbeat)).total_seconds()
+    except (ValueError, TypeError):
+        elapsed = 0
     safe_data = {k: v for k, v in data.items() if k != "owner_token"}
     safe_data["elapsed_minutes"] = round(elapsed / 60, 1)
     safe_data["expired"] = elapsed > LOCK_EXPIRY_SECONDS

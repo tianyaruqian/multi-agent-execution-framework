@@ -1,6 +1,6 @@
 # TASKS.md 任务队列 Schema
 
-# 字段约束定义，供 validate-state.ps1 或 agent 自检使用。
+# 字段约束定义，供 validate_state.py 或 agent 自检使用。
 
 task_fields:
   batch_id:

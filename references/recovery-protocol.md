@@ -101,3 +101,21 @@ if m:
 - [ ] 备份目录存在且完整
 - [ ] Git 工作区状态已确认
 - [ ] 没有文件被其他进程锁定
+
+## 幂等性验证（新增）
+
+恢复时，对于标记为 COMPLETED 的任务，检查 `done_marker` 文件是否存在：
+
+```python
+from pathlib import Path
+
+done_marker_path = Path("<project-root>") / task.get("done_marker", "")
+if done_marker_path.exists():
+    # Marker 存在 → 自动标记为 COMPLETED（skip_if_verified 语义）
+    print(f"[跳过] {task['batch_id']} — done_marker 已存在")
+else:
+    # Marker 不存在 → 重新执行或标记为 ERROR
+    print(f"[重新执行] {task['batch_id']} — done_marker 缺失")
+```
+
+这确保了批次恢复时的幂等性，避免重复执行已成功完成的批次。

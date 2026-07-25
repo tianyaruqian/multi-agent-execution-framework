@@ -1,6 +1,8 @@
-# 多 Agent 协作执行框架
+# 多 Agent 文件安全控制层 (MAEF)
 
-通用多 Agent 协作执行框架。将任意多步骤项目分解为 **阶段(stage) > 批次(batch) > 任务(task)** 的层级结构，多个 Agent 按角色并行执行，支持跨 session 恢复和阶段级人工确认。
+专为文件批量操作设计的安全控制层。将文件迁移、分类、格式治理等任务分解为 **阶段(stage) > 批次(batch) > 任务(task)** 的层级结构，多个 Agent 按角色并行执行，支持跨 session 恢复和阶段级人工确认。
+
+**当前版本**: 1.4.0
 
 ## 核心能力
 
@@ -8,6 +10,10 @@
 - **跨 session 恢复** — session 中断后，新 session 只需读取 ~50 行状态文件即可续传
 - **无人值守自执行** — 读取任务列表 → 执行 → 记录状态 → 输出报告和建议 → 暂停等待确认
 - **轻量级状态恢复** — CURRENT.md 记录全局进度，不需要读全部历史上下文
+- **Worker 超时检测** — 心跳文件机制 + 超时阈值，自动感知 Worker 崩溃
+- **幂等性保障** — done_marker 验证 + rerun_policy 配置，恢复时避免重复执行
+- **进度可视化** — ASCII 进度条 + `maef_utils.py status` 命令
+- **Hooks 扩展** — 批次/阶段完成回调，集成 Git commit、告警通知等
 
 ## 快速开始
 
@@ -134,39 +140,40 @@ multi-agent-execution-framework/
 ├── LICENSE.txt                       # MIT 许可证
 ├── .gitignore                        # Git 忽略规则
 ├── scripts/                          # Python 工具脚本
-│   ├── maef_utils.py                 # 工具函数集（备份/哈希/锁/日志等）
-│   ├── validate_state.py             # 状态文件校验工具
-│   └── new_project.py                # 项目初始化工具
+│   ├── maef_utils.py                 # 工具函数集（备份/哈希/锁/日志/进度等）
+│   ├── validate_state.py             # 状态文件校验工具（Schema 驱动）
+│   └── new_project.py                # 项目初始化工具（含 sanitize）
 ├── schemas/                          # 状态文件 schema
 │   ├── CURRENT.schema.yaml
 │   └── TASKS.schema.yaml
 └── references/
     ├── recovery-protocol.md          # 跨 session 恢复协议
-    ├── agent-role-registry.md        # Agent 角色注册与通信
+    ├── agent-role-registry.md        # Agent 角色注册与通信（6 个预置角色）
     ├── safety-boundaries.md          # 三级安全体系 + 执行锁
     ├── ownership-and-locking.md      # 项目所有权与锁机制
     ├── stage-model.md                # 阶段/批次/任务层级模型
     ├── python-utilities.md           # Python 工具函数文档
     ├── credentials-security.md       # 凭证安全
-    ├── custom-roles-guide.md         # 自定义角色指南
     ├── report-templates/             # 报告模板
-    │   ├── execution-report.md       # 批次执行报告
+    │   ├── execution-report.md       # 批次执行报告（完整版）
+    │   ├── execution-report-lite.md  # 批次执行报告（精简版）
     │   ├── acceptance-report.md      # 阶段验收报告
     │   └── issue-report.md           # 问题/阻塞报告
     ├── templates/                    # 项目级模板
     │   ├── CURRENT-template.md       # 状态文件模板
-    │   └── TASKS-template.md         # 任务队列模板
+    │   ├── TASKS-template.md         # 任务队列模板
+    │   └── stage-template.md         # 阶段定义模板
     └── examples/                     # 使用示例
         ├── minimal-running-example.md
-        └── knowledge-base-migration-example.md
+        ├── knowledge-base-migration-example.md
+        └── obsidian-integration.md   # Obsidian CLI 集成示例
 ```
 
 ## 兼容性
 
 - ✅ 需要 Python 3.8+、本地文件系统读写权限、Git（可选）
 - ✅ 跨平台：Windows / macOS / Linux
-- ✅ 适用于任何需要多步骤、多角色、可恢复执行的项目
-- ✅ 不限于知识库迁移（文件分类、数据清洗、文档整理等都适用）
+- ✅ 特别适用于 Obsidian 知识库迁移、文件分类整理、Markdown 格式治理等批量文件操作场景
 
 ## 许可证
 
